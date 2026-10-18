@@ -462,10 +462,16 @@ fn tool_call_summary(name: &str, input: &serde_json::Value) -> String {
             .get("description")
             .and_then(|v| v.as_str())
             .map(String::from),
+        _ if name == "js" || name.ends_with("__js") || name.contains("cua_repl") => input
+            .get("code")
+            .or_else(|| input.get("script"))
+            .and_then(|v| v.as_str())
+            .map(|s| truncate_str(s, 120)),
         _ => None,
     };
     match detail {
         Some(d) => format!("{}: {}", name, d),
+        None if !input.is_null() => format!("{}: {}", name, truncate_str(&input.to_string(), 120)),
         None => name.to_string(),
     }
 }
@@ -608,8 +614,8 @@ fn build_codex_lines(path: &std::path::Path, lines: &mut Vec<StyledLine>) -> Res
                 CodexRole::User => push_role(lines, "User", &text, true),
                 CodexRole::Assistant => push_role(lines, "Codex", &text, false),
             },
-            CodexItem::ToolCall { name } => {
-                push_tool(lines, &name, &serde_json::Value::Null);
+            CodexItem::ToolCall { name, input } => {
+                push_tool(lines, &name, &input);
             }
             CodexItem::ToolOutput { output } => {
                 if !output.is_empty() {
@@ -712,8 +718,8 @@ fn print_codex(path: &std::path::Path) -> Result<()> {
                 CodexRole::User => print_role_stdout("User", &text, true),
                 CodexRole::Assistant => print_role_stdout("Codex", &text, false),
             },
-            CodexItem::ToolCall { name } => {
-                print_tool_stdout(&name, &serde_json::Value::Null);
+            CodexItem::ToolCall { name, input } => {
+                print_tool_stdout(&name, &input);
             }
             CodexItem::ToolOutput { output } => {
                 if !output.is_empty() {

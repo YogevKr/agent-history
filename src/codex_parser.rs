@@ -166,8 +166,8 @@ pub(crate) fn process_codex_file_with_items(
                 append_text(&mut full_text, text);
                 append_text(&mut full_text, "\n\n");
             }
-            CodexItem::ToolCall { name } => {
-                append_text(&mut full_text, &format!("[Tool: {}]\n\n", name));
+            CodexItem::ToolCall { name, input } => {
+                append_text(&mut full_text, &format!("[Tool: {}]\n{}\n\n", name, input));
             }
             CodexItem::ToolOutput { output } => {
                 let truncated = if output.len() > MAX_OUTPUT_PER_ITEM {
@@ -315,7 +315,7 @@ mod tests {
             r#"{"timestamp":"2026-03-19T14:28:54Z","type":"session_meta","payload":{"id":"resp-test"}}"#,
             r#"{"timestamp":"2026-03-19T14:29:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"What is Rust?"}]}}"#,
             r#"{"timestamp":"2026-03-19T14:29:01Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Rust is a systems language."}]}}"#,
-            r#"{"timestamp":"2026-03-19T14:29:02Z","type":"response_item","payload":{"type":"function_call","name":"read_file","arguments":"{}","call_id":"c1"}}"#,
+            r#"{"timestamp":"2026-03-19T14:29:02Z","type":"response_item","payload":{"type":"function_call","name":"read_file","arguments":"{\"path\":\"launch.js\"}","call_id":"c1"}}"#,
             r#"{"timestamp":"2026-03-19T14:29:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"file contents here"}}"#,
             r#"{"timestamp":"2026-03-19T14:29:04Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"system prompt"}]}}"#,
         ];
@@ -330,6 +330,7 @@ mod tests {
             .full_text
             .contains("Assistant: Rust is a systems language."));
         assert!(conv.full_text.contains("[Tool: read_file]"));
+        assert!(conv.full_text.contains("launch.js"));
         assert!(conv.full_text.contains("[Tool Output]"));
         assert!(conv.full_text.contains("file contents here"));
         // developer message should be skipped

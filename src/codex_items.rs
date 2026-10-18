@@ -10,9 +10,17 @@ pub enum CodexRole {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CodexItem {
-    Message { role: CodexRole, text: String },
-    ToolCall { name: String },
-    ToolOutput { output: String },
+    Message {
+        role: CodexRole,
+        text: String,
+    },
+    ToolCall {
+        name: String,
+        input: serde_json::Value,
+    },
+    ToolOutput {
+        output: String,
+    },
 }
 
 pub fn read_codex_lines<R: BufRead>(reader: R) -> Vec<String> {
@@ -56,13 +64,36 @@ pub fn codex_items(lines: &[String]) -> Vec<CodexItem> {
                                 items.push(CodexItem::Message { role, text });
                             }
                         }
-                        "function_call" => {
+                        "function_call" | "custom_tool_call" => {
                             if let Some(name) = item.name {
-                                items.push(CodexItem::ToolCall { name });
+                                let input = item
+                                    .arguments
+                                    .as_deref()
+                                    .or(item.input.as_deref())
+                                    .and_then(|arguments| serde_json::from_str(arguments).ok())
+                                    .unwrap_or_else(|| {
+                                        item.arguments
+                                            .or(item.input)
+                                            .map(serde_json::Value::String)
+                                            .unwrap_or(serde_json::Value::Null)
+                                    });
+                                items.push(CodexItem::ToolCall { name, input });
                             }
                         }
-                        "function_call_output" => {
+                        "web_search_call" => {
+                            if let Some(action) = item.action {
+                                items.push(CodexItem::ToolCall {
+                                    name: "web_search".to_string(),
+                                    input: action,
+                                });
+                            }
+                        }
+                        "function_call_output" | "custom_tool_call_output" => {
                             if let Some(output) = item.output {
+                                let output = match output {
+                                    serde_json::Value::String(output) => output,
+                                    value => value.to_string(),
+                                };
                                 if !output.is_empty() {
                                     items.push(CodexItem::ToolOutput { output });
                                 }
@@ -347,6 +378,27 @@ mod tests {
                 role: CodexRole::User,
                 text: "check this [Image #1]".to_string(),
             }]
+        );
+    }
+
+    #[test]
+    fn keeps_custom_calls_and_structured_outputs() {
+        let lines = strings(&[
+            r#"{"timestamp":"2026-03-19T14:29:00Z","type":"response_item","payload":{"type":"custom_tool_call","name":"js","input":"{\"code\":\"launch.js\"}"}}"#,
+            r#"{"timestamp":"2026-03-19T14:29:01Z","type":"response_item","payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"done"}]}}"#,
+        ]);
+
+        assert_eq!(
+            codex_items(&lines),
+            vec![
+                CodexItem::ToolCall {
+                    name: "js".to_string(),
+                    input: serde_json::json!({"code": "launch.js"}),
+                },
+                CodexItem::ToolOutput {
+                    output: "[{\"text\":\"done\",\"type\":\"input_text\"}]".to_string(),
+                },
+            ]
         );
     }
 }

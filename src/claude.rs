@@ -124,6 +124,8 @@ pub enum ContentBlock {
     Image {
         source: serde_json::Value,
     },
+    #[serde(other)]
+    Unknown,
 }
 
 /// Maximum characters to index per tool result to bound memory/CPU

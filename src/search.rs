@@ -438,8 +438,13 @@ fn codex_messages_from_items(items: &[CodexItem]) -> Vec<SearchMessage> {
                 };
                 push_search_message(&mut messages, role, truncate_indexed_message_text(text));
             }
-            CodexItem::ToolCall { name } => {
-                push_search_message(&mut messages, SearchRole::Tool, name.clone());
+            CodexItem::ToolCall { name, input } => {
+                let text = if input.is_null() {
+                    name.clone()
+                } else {
+                    format!("{} {}", name, input)
+                };
+                push_search_message(&mut messages, SearchRole::Tool, text);
             }
             CodexItem::ToolOutput { output } => {
                 push_search_message(
@@ -1646,7 +1651,7 @@ mod tests {
         let file = codex_jsonl(&[
             r#"{"timestamp":"2026-05-21T20:00:00Z","type":"session_meta","payload":{"id":"session-id","cwd":"/tmp/directory"}}"#,
             r#"{"timestamp":"2026-05-21T20:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"Visible transcript"}}"#,
-            r#"{"timestamp":"2026-05-21T20:00:02Z","type":"response_item","payload":{"type":"function_call","name":"shell"}}"#,
+            r#"{"timestamp":"2026-05-21T20:00:02Z","type":"response_item","payload":{"type":"function_call","name":"js","arguments":"{\"code\":\"launch-script-name\"}"}}"#,
             r#"{"timestamp":"2026-05-21T20:00:03Z","type":"response_item","payload":{"type":"function_call_output","output":"hidden-tool-needle"}}"#,
         ]);
         let conversations = vec![conversation(
@@ -1680,6 +1685,16 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].role, SearchRole::ToolOutput);
         assert!(tools[0].snippet.contains("hidden"));
+
+        let script_hits = search_message_hits(
+            &conversations,
+            &index,
+            "launch-script-name",
+            SearchScope::Tools,
+            false,
+            Local::now(),
+        );
+        assert_eq!(script_hits.len(), 1);
     }
 
     #[test]

@@ -101,7 +101,11 @@ pub struct ResponseItem {
     #[allow(dead_code)]
     pub arguments: Option<String>,
     #[serde(default)]
-    pub output: Option<String>,
+    pub output: Option<serde_json::Value>,
+    #[serde(default)]
+    pub input: Option<String>,
+    #[serde(default)]
+    pub action: Option<serde_json::Value>,
     #[serde(default)]
     #[allow(dead_code)]
     pub call_id: Option<String>,
