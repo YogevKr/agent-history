@@ -2,32 +2,13 @@ use crate::codex::{CodexLine, EventMsg, ResponseItem};
 use std::collections::HashMap;
 use std::io::BufRead;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum CodexRole {
-    User,
-    Assistant,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CodexItem {
-    Message {
-        role: CodexRole,
-        text: String,
-    },
-    ToolCall {
-        name: String,
-        input: serde_json::Value,
-    },
-    ToolOutput {
-        output: String,
-    },
-}
+use crate::transcript::{Item, Role};
 
 pub fn read_codex_lines<R: BufRead>(reader: R) -> Vec<String> {
     reader.lines().map_while(std::result::Result::ok).collect()
 }
 
-pub fn codex_items(lines: &[String]) -> Vec<CodexItem> {
+pub fn codex_items(lines: &[String]) -> Vec<Item> {
     let mut remaining_event_messages = event_message_counts(lines);
     let mut items = Vec::new();
 
@@ -45,7 +26,7 @@ pub fn codex_items(lines: &[String]) -> Vec<CodexItem> {
             "event_msg" => {
                 if let Ok(evt) = serde_json::from_str::<EventMsg>(codex_line.payload.get()) {
                     if let Some((role, text)) = event_message(&evt) {
-                        items.push(CodexItem::Message { role, text });
+                        items.push(Item::Message { role, text });
                     }
                 }
             }
@@ -61,7 +42,7 @@ pub fn codex_items(lines: &[String]) -> Vec<CodexItem> {
                                         continue;
                                     }
                                 }
-                                items.push(CodexItem::Message { role, text });
+                                items.push(Item::Message { role, text });
                             }
                         }
                         "function_call" | "custom_tool_call" => {
@@ -77,12 +58,12 @@ pub fn codex_items(lines: &[String]) -> Vec<CodexItem> {
                                             .map(serde_json::Value::String)
                                             .unwrap_or(serde_json::Value::Null)
                                     });
-                                items.push(CodexItem::ToolCall { name, input });
+                                items.push(Item::ToolCall { name, input });
                             }
                         }
                         "web_search_call" => {
                             if let Some(action) = item.action {
-                                items.push(CodexItem::ToolCall {
+                                items.push(Item::ToolCall {
                                     name: "web_search".to_string(),
                                     input: action,
                                 });
@@ -95,7 +76,7 @@ pub fn codex_items(lines: &[String]) -> Vec<CodexItem> {
                                     value => value.to_string(),
                                 };
                                 if !output.is_empty() {
-                                    items.push(CodexItem::ToolOutput { output });
+                                    items.push(Item::ToolOutput { output });
                                 }
                             }
                         }
@@ -110,7 +91,7 @@ pub fn codex_items(lines: &[String]) -> Vec<CodexItem> {
     items
 }
 
-fn event_message_counts(lines: &[String]) -> HashMap<(CodexRole, String), usize> {
+fn event_message_counts(lines: &[String]) -> HashMap<(Role, String), usize> {
     let mut counts = HashMap::new();
 
     for line in lines {
@@ -136,10 +117,10 @@ fn event_message_counts(lines: &[String]) -> HashMap<(CodexRole, String), usize>
     counts
 }
 
-fn event_message(evt: &EventMsg) -> Option<(CodexRole, String)> {
+fn event_message(evt: &EventMsg) -> Option<(Role, String)> {
     let role = match evt.event_type.as_str() {
-        "user_message" => CodexRole::User,
-        "agent_message" => CodexRole::Assistant,
+        "user_message" => Role::User,
+        "agent_message" => Role::Assistant,
         _ => return None,
     };
     let text = evt.message.as_ref()?.to_string();
@@ -148,17 +129,17 @@ fn event_message(evt: &EventMsg) -> Option<(CodexRole, String)> {
     }
 
     let text = match role {
-        CodexRole::User => clean_user_message(&text)?,
-        CodexRole::Assistant => text,
+        Role::User => clean_user_message(&text)?,
+        Role::Assistant => text,
     };
 
     Some((role, text))
 }
 
-fn response_message(item: &ResponseItem) -> Option<(CodexRole, String)> {
+fn response_message(item: &ResponseItem) -> Option<(Role, String)> {
     let role = match item.role.as_deref()? {
-        "user" => CodexRole::User,
-        "assistant" => CodexRole::Assistant,
+        "user" => Role::User,
+        "assistant" => Role::Assistant,
         _ => return None,
     };
 
@@ -170,11 +151,11 @@ fn response_message(item: &ResponseItem) -> Option<(CodexRole, String)> {
         .filter(|text| !text.is_empty());
 
     let text = match role {
-        CodexRole::User => parts
+        Role::User => parts
             .filter_map(clean_user_message)
             .collect::<Vec<_>>()
             .join("\n\n"),
-        CodexRole::Assistant => parts.collect::<Vec<_>>().join("\n\n"),
+        Role::Assistant => parts.collect::<Vec<_>>().join("\n\n"),
     };
 
     if text.is_empty() {
@@ -273,12 +254,12 @@ mod tests {
         assert_eq!(
             items,
             vec![
-                CodexItem::Message {
-                    role: CodexRole::User,
+                Item::Message {
+                    role: Role::User,
                     text: "Hello".to_string(),
                 },
-                CodexItem::Message {
-                    role: CodexRole::Assistant,
+                Item::Message {
+                    role: Role::Assistant,
                     text: "Hi".to_string(),
                 },
             ]
@@ -298,12 +279,12 @@ mod tests {
         assert_eq!(
             items,
             vec![
-                CodexItem::Message {
-                    role: CodexRole::User,
+                Item::Message {
+                    role: Role::User,
                     text: "Response only".to_string(),
                 },
-                CodexItem::Message {
-                    role: CodexRole::User,
+                Item::Message {
+                    role: Role::User,
                     text: "Hello".to_string(),
                 },
             ]
@@ -321,8 +302,8 @@ mod tests {
 
         assert_eq!(
             items,
-            vec![CodexItem::Message {
-                role: CodexRole::User,
+            vec![Item::Message {
+                role: Role::User,
                 text: "real prompt".to_string(),
             }]
         );
@@ -338,8 +319,8 @@ mod tests {
 
         assert_eq!(
             items,
-            vec![CodexItem::Message {
-                role: CodexRole::User,
+            vec![Item::Message {
+                role: Role::User,
                 text: "real prompt".to_string(),
             }]
         );
@@ -356,8 +337,8 @@ mod tests {
 
         assert_eq!(
             items,
-            vec![CodexItem::Message {
-                role: CodexRole::User,
+            vec![Item::Message {
+                role: Role::User,
                 text: "check this [Image #1]".to_string(),
             }]
         );
@@ -374,8 +355,8 @@ mod tests {
 
         assert_eq!(
             items,
-            vec![CodexItem::Message {
-                role: CodexRole::User,
+            vec![Item::Message {
+                role: Role::User,
                 text: "check this [Image #1]".to_string(),
             }]
         );
@@ -391,11 +372,11 @@ mod tests {
         assert_eq!(
             codex_items(&lines),
             vec![
-                CodexItem::ToolCall {
+                Item::ToolCall {
                     name: "js".to_string(),
                     input: serde_json::json!({"code": "launch.js"}),
                 },
-                CodexItem::ToolOutput {
+                Item::ToolOutput {
                     output: "[{\"text\":\"done\",\"type\":\"input_text\"}]".to_string(),
                 },
             ]

@@ -23,6 +23,16 @@ fn build_resume_command(conv: &Conversation) -> Result<Command> {
             ]);
             command
         }
+        SessionSource::Pi => {
+            let mut command = Command::new("pi");
+            command.arg("--session").arg(conv.path.canonicalize()?);
+            command
+        }
+        SessionSource::Agy => {
+            let mut command = Command::new("agy");
+            command.arg("--conversation").arg(&conv.session_id);
+            command
+        }
         SessionSource::Codex => {
             let teamcodex = codex_model_provider(&conv.path)?.as_deref() == Some("teamcodex");
             let mut command = Command::new(if teamcodex { "tcx" } else { "codex" });
@@ -61,6 +71,7 @@ fn resume_cwd(conv: &Conversation) -> Option<PathBuf> {
     match conv.source {
         SessionSource::Claude => conv.cwd.clone().or_else(|| claude_directory_path(conv)),
         SessionSource::Codex => None,
+        SessionSource::Pi | SessionSource::Agy => conv.cwd.clone().filter(|cwd| cwd.is_dir()),
     }
 }
 

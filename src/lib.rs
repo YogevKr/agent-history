@@ -1,3 +1,4 @@
+mod agy;
 mod claude;
 mod claude_loader;
 mod claude_parser;
@@ -13,15 +14,17 @@ mod filters;
 mod history;
 mod interactive;
 mod path;
+mod pi;
 mod resume;
 mod search;
 mod session_store;
 mod startup_cache;
 mod syntax;
 mod theme;
+mod transcript;
 mod viewer;
 
-use crate::cli::{parse_duration_secs, Cli, SearchGroup, SourceFilter};
+use crate::cli::{parse_duration_secs, Cli, SearchGroup};
 use crate::display::{format_model_short, format_result, short_id, truncate};
 use crate::filters::SessionFilters;
 use crate::history::{Conversation, SessionSource};
@@ -196,7 +199,7 @@ struct DoctorCheck {
 }
 
 fn print_status(store: &SessionStore, args: &Cli) -> error::Result<()> {
-    let report = status_report(store);
+    let report = status_report(store, args);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -215,7 +218,7 @@ fn print_status(store: &SessionStore, args: &Cli) -> error::Result<()> {
 }
 
 fn print_doctor(store: &SessionStore, args: &Cli) -> error::Result<()> {
-    let report = doctor_report(store);
+    let report = doctor_report(store, args);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -228,9 +231,9 @@ fn print_doctor(store: &SessionStore, args: &Cli) -> error::Result<()> {
     Ok(())
 }
 
-fn status_report(store: &SessionStore) -> StatusReport {
+fn status_report(store: &SessionStore, args: &Cli) -> StatusReport {
     let mut sources = BTreeMap::new();
-    for source in [SessionSource::Claude, SessionSource::Codex] {
+    for source in initial_sources_from_args(args) {
         let path = source_path(source);
         let sessions = store
             .conversations()
@@ -261,11 +264,15 @@ fn status_report(store: &SessionStore) -> StatusReport {
     }
 }
 
-fn doctor_report(store: &SessionStore) -> DoctorReport {
-    let status = status_report(store);
+fn doctor_report(store: &SessionStore, args: &Cli) -> DoctorReport {
+    let status = status_report(store, args);
     let mut checks = Vec::new();
 
     for (source, source_report) in &status.sources {
+        // With no source filter, users can have any combination of agents installed.
+        if args.source.is_none() && !source_report.exists {
+            continue;
+        }
         checks.push(DoctorCheck {
             name: "source_path",
             ok: source_report.exists,
@@ -317,6 +324,8 @@ fn sqlite_fts_check() -> DoctorCheck {
 
 fn source_path(source: SessionSource) -> PathBuf {
     match source {
+        SessionSource::Pi => pi::session_root(),
+        SessionSource::Agy => agy::brain_root(),
         SessionSource::Claude => {
             let claude_dir = std::env::var("CLAUDE_CONFIG_DIR")
                 .map(PathBuf::from)
@@ -393,15 +402,14 @@ fn compact_text(text: &str) -> String {
 }
 
 fn initial_sources_from_args(args: &Cli) -> Vec<SessionSource> {
-    match args.source.as_ref() {
-        Some(SourceFilter::Claude) => vec![SessionSource::Claude],
-        Some(SourceFilter::Codex) => vec![SessionSource::Codex],
-        None => vec![SessionSource::Claude, SessionSource::Codex],
+    match args.source {
+        Some(source) => vec![source],
+        None => filters::ALL_SOURCES.to_vec(),
     }
 }
 
 fn load_initial_store(sources: &[SessionSource]) -> SessionStore {
-    load_initial_store_with(sources, load_initial_source)
+    load_initial_store_with(sources, session_store::load_source)
 }
 
 fn load_initial_store_with(
@@ -416,19 +424,11 @@ fn load_initial_store_with(
     SessionStore::from_loaded(conversations, sources.iter().copied())
 }
 
-fn load_initial_source(source: SessionSource) -> error::Result<Vec<Conversation>> {
-    match source {
-        SessionSource::Claude => claude_loader::load_claude_sessions(),
-        SessionSource::Codex => codex_loader::load_codex_sessions(),
-    }
-}
-
 fn filters_from_args(args: &Cli) -> SessionFilters {
-    let mut filters = match args.source.as_ref() {
-        Some(SourceFilter::Claude) => SessionFilters::source_only(SessionSource::Claude),
-        Some(SourceFilter::Codex) => SessionFilters::source_only(SessionSource::Codex),
-        None => SessionFilters::all(),
-    };
+    let mut filters = args
+        .source
+        .map(SessionFilters::source_only)
+        .unwrap_or_else(SessionFilters::all);
 
     if let Some(directory) = args.directory.as_ref() {
         filters.set_directory_contains(directory);
@@ -547,7 +547,7 @@ mod tests {
         }
     }
 
-    fn cli_with_filters(source: Option<SourceFilter>, directory: Option<&str>) -> Cli {
+    fn cli_with_filters(source: Option<SessionSource>, directory: Option<&str>) -> Cli {
         Cli {
             query: None,
             source,
@@ -572,7 +572,7 @@ mod tests {
 
     #[test]
     fn cli_source_initializes_filter_to_codex_only() {
-        let args = cli_with_filters(Some(SourceFilter::Codex), None);
+        let args = cli_with_filters(Some(SessionSource::Codex), None);
         let conversations = [
             conversation_with("codex", SessionSource::Codex, Some("agent-history")),
             conversation_with("claude", SessionSource::Claude, Some("agent-history")),
@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn cli_directory_filter_matches_later_enabled_sources() {
-        let args = cli_with_filters(Some(SourceFilter::Codex), Some("agent"));
+        let args = cli_with_filters(Some(SessionSource::Codex), Some("agent"));
         let later_loaded_claude =
             conversation_with("claude-agent", SessionSource::Claude, Some("agent-history"));
 
@@ -645,6 +645,7 @@ mod tests {
                         "claude load failed".to_string(),
                     )),
                     SessionSource::Codex => Ok(vec![codex.clone()]),
+                    _ => unreachable!(),
                 }
             });
 

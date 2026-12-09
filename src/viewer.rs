@@ -1,11 +1,11 @@
 //! Readable session viewer — re-parses JSONL and builds styled lines.
 
 use crate::claude::{extract_text_from_user, ContentBlock, LogEntry};
-use crate::codex_items::{codex_items, read_codex_lines, CodexItem, CodexRole};
 use crate::error::Result;
 use crate::history::{Conversation, SessionSource};
 use crate::syntax;
 use crate::theme::theme;
+use crate::transcript::{Item, Role};
 use pulldown_cmark::{CodeBlockKind, Event as MdEvent, Parser as MdParser, Tag, TagEnd};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -141,7 +141,7 @@ pub fn build_session_lines(conv: &Conversation) -> Result<Vec<StyledLine>> {
     // Content
     match conv.source {
         SessionSource::Claude => build_claude_lines(&conv.path, &mut lines)?,
-        SessionSource::Codex => build_codex_lines(&conv.path, &mut lines)?,
+        _ => build_transcript_lines(conv, &mut lines)?,
     }
 
     Ok(lines)
@@ -180,7 +180,7 @@ pub fn review_session(conv: &Conversation) -> Result<()> {
 
     match conv.source {
         SessionSource::Claude => print_claude(&conv.path)?,
-        SessionSource::Codex => print_codex(&conv.path)?,
+        _ => print_transcript(conv)?,
     }
     Ok(())
 }
@@ -604,20 +604,17 @@ fn build_claude_lines(path: &std::path::Path, lines: &mut Vec<StyledLine>) -> Re
     Ok(())
 }
 
-fn build_codex_lines(path: &std::path::Path, lines: &mut Vec<StyledLine>) -> Result<()> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-
-    for item in codex_items(&read_codex_lines(reader)) {
+fn build_transcript_lines(conv: &Conversation, lines: &mut Vec<StyledLine>) -> Result<()> {
+    for item in crate::transcript::read_items(conv)? {
         match item {
-            CodexItem::Message { role, text } => match role {
-                CodexRole::User => push_role(lines, "User", &text, true),
-                CodexRole::Assistant => push_role(lines, "Codex", &text, false),
+            Item::Message { role, text } => match role {
+                Role::User => push_role(lines, "User", &text, true),
+                Role::Assistant => push_role(lines, conv.source.label(), &text, false),
             },
-            CodexItem::ToolCall { name, input } => {
+            Item::ToolCall { name, input } => {
                 push_tool(lines, &name, &input);
             }
-            CodexItem::ToolOutput { output } => {
+            Item::ToolOutput { output } => {
                 if !output.is_empty() {
                     push_tool_output(lines, &output);
                 }
@@ -709,19 +706,17 @@ fn print_claude(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn print_codex(path: &std::path::Path) -> Result<()> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    for item in codex_items(&read_codex_lines(reader)) {
+fn print_transcript(conv: &Conversation) -> Result<()> {
+    for item in crate::transcript::read_items(conv)? {
         match item {
-            CodexItem::Message { role, text } => match role {
-                CodexRole::User => print_role_stdout("User", &text, true),
-                CodexRole::Assistant => print_role_stdout("Codex", &text, false),
+            Item::Message { role, text } => match role {
+                Role::User => print_role_stdout("User", &text, true),
+                Role::Assistant => print_role_stdout(conv.source.label(), &text, false),
             },
-            CodexItem::ToolCall { name, input } => {
+            Item::ToolCall { name, input } => {
                 print_tool_stdout(&name, &input);
             }
-            CodexItem::ToolOutput { output } => {
+            Item::ToolOutput { output } => {
                 if !output.is_empty() {
                     print_tool_output_stdout(&output);
                 }

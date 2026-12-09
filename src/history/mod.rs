@@ -4,10 +4,23 @@ use std::cmp::Ordering;
 use std::path::PathBuf;
 
 /// Source of a session
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum SessionSource {
     Claude,
     Codex,
+    Pi,
+    Agy,
+}
+
+impl SessionSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Pi => "Pi",
+            Self::Agy => "Agy",
+        }
+    }
 }
 
 impl std::fmt::Display for SessionSource {
@@ -15,6 +28,8 @@ impl std::fmt::Display for SessionSource {
         match self {
             SessionSource::Claude => write!(f, "claude"),
             SessionSource::Codex => write!(f, "codex"),
+            SessionSource::Pi => write!(f, "pi"),
+            SessionSource::Agy => write!(f, "agy"),
         }
     }
 }

@@ -2004,13 +2004,12 @@ fn draw_session_line(
     expanded_tree_roots: &HashSet<String>,
     collapse_enabled: bool,
 ) -> io::Result<()> {
-    let source_tag = match conv.source {
-        SessionSource::Claude => "claude",
-        SessionSource::Codex => "codex",
-    };
+    let source_tag = conv.source;
     let source_color = match conv.source {
         SessionSource::Claude => Color::Blue,
         SessionSource::Codex => Color::Green,
+        SessionSource::Pi => Color::Cyan,
+        SessionSource::Agy => Color::Magenta,
     };
 
     let age = format_relative_time(picker_display_timestamp(
@@ -2718,7 +2717,7 @@ mod tests {
 
         let panel = filter_overlay_panel(&conversations, &filters, &overlay);
 
-        assert_eq!(panel.agent_summary, "2/2");
+        assert_eq!(panel.agent_summary, "4/4");
         assert_eq!(panel.directory_summary, "2/2");
         assert_eq!(panel.right_rows[0].content, "Search directory: wors");
         assert_eq!(panel.right_rows[1].content, "> wors · 2/2 selected");

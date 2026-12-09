@@ -3,7 +3,12 @@ use chrono::{DateTime, Local};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-pub const ALL_SOURCES: [SessionSource; 2] = [SessionSource::Claude, SessionSource::Codex];
+pub const ALL_SOURCES: [SessionSource; 4] = [
+    SessionSource::Claude,
+    SessionSource::Codex,
+    SessionSource::Pi,
+    SessionSource::Agy,
+];
 
 pub enum DirectorySelection {
     All,

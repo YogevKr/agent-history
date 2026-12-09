@@ -3,9 +3,9 @@ use crate::claude::{
     ContentBlock, LogEntry,
 };
 use crate::claude_parser::process_claude_file;
-use crate::codex_items::{codex_items, read_codex_lines, CodexItem, CodexRole};
 use crate::codex_parser::{process_codex_file, process_codex_file_with_items};
 use crate::history::{Conversation, SessionSource};
+use crate::transcript::{Item, Role};
 use chrono::{DateTime, Duration, Local};
 use rayon::prelude::*;
 use rusqlite::{params, Connection, OpenFlags};
@@ -230,13 +230,20 @@ fn indexed_body_and_messages(
     conv: &Conversation,
     modified: SystemTime,
 ) -> (String, Vec<SearchMessage>) {
+    if matches!(conv.source, SessionSource::Pi | SessionSource::Agy) {
+        let messages = search_messages_for_conversation(conv);
+        let mut parsed = conv.clone();
+        parsed.full_text = transcript_text(&messages);
+        return (conversation_index_body(&parsed), messages);
+    }
+
     if conv.source == SessionSource::Codex && conv.full_text.is_empty() {
         if let Ok(Some((parsed, items))) =
             process_codex_file_with_items(conv.path.clone(), Some(modified))
         {
             return (
                 conversation_index_body(&parsed),
-                codex_messages_from_items(&items),
+                messages_from_items(&items),
             );
         }
     }
@@ -257,11 +264,25 @@ fn full_search_index_body_with_modified(conv: &Conversation, modified: SystemTim
         .unwrap_or_else(|| conversation_index_body(conv))
 }
 
+fn transcript_text(messages: &[SearchMessage]) -> String {
+    let mut body = String::new();
+    for message in messages {
+        body.push(' ');
+        body.push_str(&message.text);
+    }
+    body
+}
+
 fn hydrate_full_conversation(
     conv: &Conversation,
     modified: Option<SystemTime>,
 ) -> Option<Conversation> {
     match conv.source {
+        SessionSource::Pi | SessionSource::Agy => {
+            let mut parsed = conv.clone();
+            parsed.full_text = transcript_text(&search_messages_for_conversation(conv));
+            Some(parsed)
+        }
         SessionSource::Claude => process_claude_file(conv.path.clone(), modified)
             .ok()
             .flatten(),
@@ -314,7 +335,11 @@ fn conversation_metadata_text(conv: &Conversation) -> String {
 pub fn search_messages_for_conversation(conv: &Conversation) -> Vec<SearchMessage> {
     match conv.source {
         SessionSource::Claude => claude_search_messages(&conv.path).unwrap_or_default(),
-        SessionSource::Codex => codex_search_messages(&conv.path).unwrap_or_default(),
+        SessionSource::Codex | SessionSource::Pi | SessionSource::Agy => {
+            crate::transcript::read_items(conv)
+                .map(|items| messages_from_items(&items))
+                .unwrap_or_default()
+        }
     }
 }
 
@@ -419,26 +444,19 @@ fn claude_search_messages(path: &Path) -> std::io::Result<Vec<SearchMessage>> {
     Ok(messages)
 }
 
-fn codex_search_messages(path: &Path) -> std::io::Result<Vec<SearchMessage>> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    let lines = read_codex_lines(reader);
-    Ok(codex_messages_from_items(&codex_items(&lines)))
-}
-
-fn codex_messages_from_items(items: &[CodexItem]) -> Vec<SearchMessage> {
+fn messages_from_items(items: &[Item]) -> Vec<SearchMessage> {
     let mut messages = Vec::new();
 
     for item in items {
         match item {
-            CodexItem::Message { role, text } => {
+            Item::Message { role, text } => {
                 let role = match role {
-                    CodexRole::User => SearchRole::User,
-                    CodexRole::Assistant => SearchRole::Assistant,
+                    Role::User => SearchRole::User,
+                    Role::Assistant => SearchRole::Assistant,
                 };
                 push_search_message(&mut messages, role, truncate_indexed_message_text(text));
             }
-            CodexItem::ToolCall { name, input } => {
+            Item::ToolCall { name, input } => {
                 let text = if input.is_null() {
                     name.clone()
                 } else {
@@ -446,7 +464,7 @@ fn codex_messages_from_items(items: &[CodexItem]) -> Vec<SearchMessage> {
                 };
                 push_search_message(&mut messages, SearchRole::Tool, text);
             }
-            CodexItem::ToolOutput { output } => {
+            Item::ToolOutput { output } => {
                 push_search_message(
                     &mut messages,
                     SearchRole::ToolOutput,

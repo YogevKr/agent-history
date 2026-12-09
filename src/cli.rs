@@ -2,11 +2,7 @@ use clap::Parser;
 
 use crate::search::SearchScope;
 
-#[derive(Debug, Clone, clap::ValueEnum)]
-pub enum SourceFilter {
-    Claude,
-    Codex,
-}
+use crate::history::SessionSource;
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum SearchGroup {
@@ -14,7 +10,7 @@ pub enum SearchGroup {
     Messages,
 }
 
-/// Unified search across Claude Code and Codex CLI session history
+/// Unified search across Claude Code, Codex CLI, Pi, and Antigravity CLI session history
 #[derive(Parser, Debug)]
 #[command(name = "agent-history", version, about)]
 pub struct Cli {
@@ -27,7 +23,7 @@ pub struct Cli {
 
     /// Filter by session source
     #[arg(long, value_enum)]
-    pub source: Option<SourceFilter>,
+    pub source: Option<SessionSource>,
 
     /// Filter by directory/cwd name
     #[arg(long, alias = "project")]

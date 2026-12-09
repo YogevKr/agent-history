@@ -2,7 +2,7 @@
 name = "agent-history"
 version = "0.1.12"
 edition = "2021"
-description = "Unified Claude Code + Codex CLI session search"
+description = "Search Claude Code, Codex CLI, Pi, and Antigravity CLI sessions"
 license = "MIT"
 
 [dependencies]

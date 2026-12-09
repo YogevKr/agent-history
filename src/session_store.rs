@@ -95,10 +95,12 @@ impl SessionStore {
     }
 }
 
-fn load_source(source: SessionSource) -> crate::error::Result<Vec<Conversation>> {
+pub(crate) fn load_source(source: SessionSource) -> crate::error::Result<Vec<Conversation>> {
     match source {
         SessionSource::Claude => crate::claude_loader::load_claude_sessions(),
         SessionSource::Codex => crate::codex_loader::load_codex_sessions(),
+        SessionSource::Pi => crate::pi::load(),
+        SessionSource::Agy => crate::agy::load(),
     }
 }
 
@@ -221,7 +223,7 @@ mod tests {
 
         assert_eq!(
             store.missing_enabled_sources(&filters),
-            vec![SessionSource::Claude]
+            vec![SessionSource::Claude, SessionSource::Pi, SessionSource::Agy]
         );
     }
 

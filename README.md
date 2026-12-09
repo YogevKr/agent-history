@@ -1,6 +1,6 @@
 # agent-history
 
-Unified search and viewer for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and [Codex CLI](https://github.com/openai/codex) session history.
+Unified search and viewer for [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex CLI](https://github.com/openai/codex), Pi, and Antigravity CLI (agy) session history.
 
 Browse, search, and review your AI coding sessions from one place — with syntax-highlighted code blocks, a ledger-style conversation layout, and an interactive TUI picker.
 
@@ -14,7 +14,7 @@ For other install methods, see [Install](#install).
 
 ## Features
 
-- **Unified search** across Claude Code and Codex CLI sessions
+- **Unified search** across Claude Code, Codex CLI, Pi, and Antigravity CLI sessions
 - **Interactive TUI** — fzf-style session picker with in-app pager
 - **Syntax highlighting** — code blocks rendered with [syntect](https://github.com/trishume/syntect)
 - **Ledger layout** — clean `You │` / `Claude │` column format
@@ -47,6 +47,8 @@ agent-history "auth flow"
 
 # Filter by source, directory, or time
 agent-history --source claude --directory my-app --since 7d
+agent-history --source pi --list
+agent-history --source agy "auth flow"
 
 # Show a specific session (non-interactive; full ID or unique prefix)
 agent-history --show <session-id-or-prefix>
@@ -79,10 +81,19 @@ Other Codex sessions continue to use `codex resume`.
 
 ## How It Works
 
-agent-history reads the JSONL session files that Claude Code and Codex CLI write to disk:
+agent-history reads local JSONL session files.
 
 - **Claude Code**: `~/.claude/projects/*/sessions/*.jsonl`
 - **Codex CLI**: `~/.codex/sessions/*.jsonl`
+- **Pi**: `~/.pi/agent/sessions/<project>/*.jsonl`
+- **Antigravity CLI**: `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`
+
+Pi searches use all recorded branches in file order. Set `PI_CODING_AGENT_SESSION_DIR` to search a custom session directory.
+The default session directory follows `PI_CODING_AGENT_DIR`.
+
+Antigravity CLI searches use `transcript.jsonl` when the full transcript is absent.
+Session titles and workspace paths come from the local Antigravity summary database when available.
+Resume uses `pi --session <file>` or `agy --conversation <id>`.
 
 Sessions are loaded in parallel, deduplicated, and sorted by timestamp. The viewer parses markdown with [pulldown-cmark](https://github.com/raphlinus/pulldown-cmark), highlights code with syntect, and renders everything with raw [crossterm](https://github.com/crossterm-rs/crossterm) calls.
 

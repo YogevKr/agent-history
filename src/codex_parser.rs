@@ -6,9 +6,10 @@ use std::time::SystemTime;
 use chrono::{DateTime, Local, TimeZone};
 
 use crate::codex::{CodexLine, EventMsg, SessionMeta, TurnContext};
-use crate::codex_items::{codex_items, read_codex_lines, CodexItem, CodexRole};
+use crate::codex_items::{codex_items, read_codex_lines};
 use crate::error::Result;
 use crate::history::{Conversation, SessionSource};
+use crate::transcript::{Item, Role};
 
 const MAX_FULL_TEXT: usize = 256 * 1024; // 256KB cap
 const MAX_OUTPUT_PER_ITEM: usize = 16 * 1024; // 16KB cap per function_call_output
@@ -75,7 +76,7 @@ pub fn process_codex_file(
 pub(crate) fn process_codex_file_with_items(
     path: PathBuf,
     modified: Option<SystemTime>,
-) -> Result<Option<(Conversation, Vec<CodexItem>)>> {
+) -> Result<Option<(Conversation, Vec<Item>)>> {
     let file = File::open(&path)?;
     let reader = BufReader::new(file);
 
@@ -144,16 +145,16 @@ pub(crate) fn process_codex_file_with_items(
     let items = codex_items(&lines);
     for item in &items {
         match item {
-            CodexItem::Message { role, text } => {
+            Item::Message { role, text } => {
                 message_count += 1;
                 let label = match role {
-                    CodexRole::User => {
+                    Role::User => {
                         if preview.is_empty() {
                             preview = text.chars().take(200).collect();
                         }
                         "User: "
                     }
-                    CodexRole::Assistant => {
+                    Role::Assistant => {
                         if preview.is_empty() {
                             if let Some(content) = subagent_dispatch_content(text) {
                                 preview = content.chars().take(200).collect();
@@ -166,10 +167,10 @@ pub(crate) fn process_codex_file_with_items(
                 append_text(&mut full_text, text);
                 append_text(&mut full_text, "\n\n");
             }
-            CodexItem::ToolCall { name, input } => {
+            Item::ToolCall { name, input } => {
                 append_text(&mut full_text, &format!("[Tool: {}]\n{}\n\n", name, input));
             }
-            CodexItem::ToolOutput { output } => {
+            Item::ToolOutput { output } => {
                 let truncated = if output.len() > MAX_OUTPUT_PER_ITEM {
                     let mut end = MAX_OUTPUT_PER_ITEM;
                     while end > 0 && !output.is_char_boundary(end) {

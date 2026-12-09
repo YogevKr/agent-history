@@ -2,10 +2,10 @@
 //! Only includes user and assistant text messages (no tool calls, outputs, or thinking).
 
 use crate::claude::{extract_text_from_user, ContentBlock, LogEntry};
-use crate::codex_items::{codex_items, read_codex_lines, CodexItem, CodexRole};
 use crate::display::format_model_short;
 use crate::error::Result;
 use crate::history::{Conversation, SessionSource};
+use crate::transcript::{Item, Role};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -32,7 +32,7 @@ pub fn to_markdown(conv: &Conversation) -> Result<String> {
     // Messages
     match conv.source {
         SessionSource::Claude => render_claude_md(&conv.path, &mut md)?,
-        SessionSource::Codex => render_codex_md(&conv.path, &mut md)?,
+        _ => render_transcript_md(conv, &mut md)?,
     }
 
     Ok(md)
@@ -203,15 +203,12 @@ fn render_claude_md(path: &Path, md: &mut String) -> Result<()> {
     Ok(())
 }
 
-fn render_codex_md(path: &Path, md: &mut String) -> Result<()> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-
-    for item in codex_items(&read_codex_lines(reader)) {
-        if let CodexItem::Message { role, text } = item {
+fn render_transcript_md(conv: &Conversation, md: &mut String) -> Result<()> {
+    for item in crate::transcript::read_items(conv)? {
+        if let Item::Message { role, text } = item {
             let label = match role {
-                CodexRole::User => "User",
-                CodexRole::Assistant => "Codex",
+                Role::User => "User",
+                Role::Assistant => conv.source.label(),
             };
             md.push_str(&format!("## {}\n\n", label));
             md.push_str(&text);
