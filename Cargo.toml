@@ -1,6 +1,6 @@
 [package]
 name = "agent-history"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 description = "Search Claude Code, Codex CLI, Pi, and Antigravity CLI sessions"
 license = "MIT"
