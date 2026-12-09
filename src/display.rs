@@ -43,7 +43,7 @@ pub fn format_result(conv: &Conversation) -> String {
         SessionSource::Claude => "[claude]".blue().to_string(),
         SessionSource::Codex => "[codex]".green().to_string(),
         SessionSource::Pi => "[pi]".cyan().to_string(),
-        SessionSource::Agy => "[agy]".magenta().to_string(),
+        SessionSource::Agy => "[antigravity]".magenta().to_string(),
     };
     let age = format_relative_time(conv.timestamp);
     let hierarchy = format_hierarchy_marker(conv);

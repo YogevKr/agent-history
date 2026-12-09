@@ -1,6 +1,6 @@
 # agent-history
 
-Unified search and viewer for [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex CLI](https://github.com/openai/codex), Pi, and Antigravity CLI (agy) session history.
+Unified search and viewer for [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex CLI](https://github.com/openai/codex), Pi, and Antigravity CLI session history.
 
 Browse, search, and review your AI coding sessions from one place — with syntax-highlighted code blocks, a ledger-style conversation layout, and an interactive TUI picker.
 
@@ -48,7 +48,7 @@ agent-history "auth flow"
 # Filter by source, directory, or time
 agent-history --source claude --directory my-app --since 7d
 agent-history --source pi --list
-agent-history --source agy "auth flow"
+agent-history --source antigravity "auth flow"
 
 # Show a specific session (non-interactive; full ID or unique prefix)
 agent-history --show <session-id-or-prefix>
@@ -91,6 +91,7 @@ agent-history reads local JSONL session files.
 Pi searches use all recorded branches in file order. Set `PI_CODING_AGENT_SESSION_DIR` to search a custom session directory.
 The default session directory follows `PI_CODING_AGENT_DIR`.
 
+The `--source agy` alias also selects Antigravity.
 Antigravity CLI searches use `transcript.jsonl` when the full transcript is absent.
 Session titles and workspace paths come from the local Antigravity summary database when available.
 Resume uses `pi --session <file>` or `agy --conversation <id>`.

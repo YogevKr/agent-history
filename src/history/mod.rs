@@ -9,6 +9,7 @@ pub enum SessionSource {
     Claude,
     Codex,
     Pi,
+    #[value(name = "antigravity", alias = "agy")]
     Agy,
 }
 
@@ -18,7 +19,7 @@ impl SessionSource {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Pi => "Pi",
-            Self::Agy => "Agy",
+            Self::Agy => "Antigravity",
         }
     }
 }
@@ -29,7 +30,7 @@ impl std::fmt::Display for SessionSource {
             SessionSource::Claude => write!(f, "claude"),
             SessionSource::Codex => write!(f, "codex"),
             SessionSource::Pi => write!(f, "pi"),
-            SessionSource::Agy => write!(f, "agy"),
+            SessionSource::Agy => write!(f, "antigravity"),
         }
     }
 }

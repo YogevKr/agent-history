@@ -150,7 +150,10 @@ fn agy_history_prefers_full_transcript_and_reads_workspace() {
         r#"{"type":"USER_INPUT","content":"Short fallback"}"#,
     )
     .unwrap();
-    check_transcript(home, "agy", "agy-id", "Agy");
+    check_transcript(home, "antigravity", "agy-id", "Antigravity");
+    let list = cli(home, &["--source", "antigravity", "--list"]);
+    assert!(list.contains("[antigravity]"));
+    assert_eq!(list, cli(home, &["--source", "agy", "--list"]));
     assert!(cli(
         home,
         &["--source", "agy", "--list", "--directory", "work space"]

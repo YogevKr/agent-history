@@ -34,7 +34,7 @@ const PICKER_HINT: &str =
     "  Enter: view  Left/Right: column  PgUp/PgDn Home/End  Tab: expand/collapse";
 const PICKER_HEADER_ROWS: usize = 4;
 const PICKER_MIN_ROWS: usize = PICKER_HEADER_ROWS + 1;
-const PICKER_SOURCE_WIDTH: usize = 8;
+const PICKER_SOURCE_WIDTH: usize = "[antigravity]".len();
 const PICKER_AGE_WIDTH: usize = 5;
 const PICKER_DIRECTORY_WIDTH: usize = 20;
 const PICKER_MODEL_WIDTH: usize = 22;

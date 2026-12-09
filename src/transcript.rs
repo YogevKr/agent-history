@@ -139,7 +139,11 @@ pub fn load_files(
     files: Vec<PathBuf>,
     read: fn(&Path) -> Result<Transcript>,
 ) -> Vec<Conversation> {
-    let key = source.to_string();
+    // Keep the on-disk key used by existing Antigravity installations.
+    let key = match source {
+        SessionSource::Agy => "agy".to_owned(),
+        _ => source.to_string(),
+    };
     let mut cache = StartupCache::open_default();
     let entries = cache
         .as_ref()
