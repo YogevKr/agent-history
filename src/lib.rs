@@ -141,9 +141,10 @@ fn run_inner() -> error::Result<()> {
                     query,
                     args.scope,
                     args.exact,
+                    args.limit,
                     Local::now(),
                 );
-                for hit in hits.iter().take(args.limit) {
+                for hit in &hits {
                     print_message_hit(&filtered, hit, args.context);
                 }
                 if hits.is_empty() {

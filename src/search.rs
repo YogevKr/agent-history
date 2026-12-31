@@ -8,17 +8,30 @@ use crate::history::{Conversation, SessionSource};
 use crate::transcript::{Item, Role};
 use chrono::{DateTime, Duration, Local};
 use rayon::prelude::*;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SEARCH_INDEX_FILE: &str = "search-index-v4.sqlite";
+const SEARCH_INDEX_FILE: &str = "search-index-v5.sqlite";
+/// Indexes of earlier versions. They are derived data, several GB in size, and
+/// nothing reads them after an upgrade.
+const LEGACY_SEARCH_INDEX_FILES: [&str; 4] = [
+    "search-index-v1.sqlite",
+    "search-index-v2.sqlite",
+    "search-index-v3.sqlite",
+    "search-index-v4.sqlite",
+];
+/// Session bytes to parse before the results go to the index. This bounds the
+/// memory and the write-ahead log of a full rebuild.
+const INDEX_BATCH_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_INDEXED_MESSAGE_TEXT: usize = 64 * 1024;
 
 /// Precomputed search data for a conversation
@@ -546,9 +559,13 @@ struct IndexedMessage {
     body: String,
 }
 
-enum IndexChange {
-    Upsert(IndexedSession),
-    Delete(String),
+impl IndexedMessage {
+    fn content_hash(&self) -> i64 {
+        let mut hasher = DefaultHasher::new();
+        self.role.as_str().hash(&mut hasher);
+        self.body.hash(&mut hasher);
+        hasher.finish() as i64
+    }
 }
 
 type SearchIndexResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -575,31 +592,51 @@ fn build_sqlite_search_index(
         ensure_private_cache_dir(parent)?;
     }
 
+    remove_legacy_search_indexes(db_path);
+
     let mut conn = Connection::open(db_path)?;
     set_private_file_permissions(db_path)?;
+    // The FTS tables are contentless: they hold the terms, not a second copy of
+    // the text. `symbols` serves the literal terms that FTS does not tokenize.
+    // `body` is kept only for user and assistant messages, for fast snippets.
+    // auto_vacuum has an effect only before the first table exists.
     conn.execute_batch(
         "
+        PRAGMA auto_vacuum = INCREMENTAL;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         CREATE TABLE IF NOT EXISTS session_meta (
+            id INTEGER PRIMARY KEY,
             path TEXT NOT NULL UNIQUE,
             session_id TEXT NOT NULL,
             size INTEGER NOT NULL,
             modified_secs INTEGER NOT NULL,
-            modified_nanos INTEGER NOT NULL
+            modified_nanos INTEGER NOT NULL,
+            symbols TEXT NOT NULL
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5(
             body,
+            content = '',
+            contentless_delete = 1,
             tokenize = 'unicode61'
         );
         CREATE TABLE IF NOT EXISTS message_meta (
-            path TEXT NOT NULL,
+            id INTEGER PRIMARY KEY,
+            session INTEGER NOT NULL,
             message_index INTEGER NOT NULL,
             role TEXT NOT NULL,
-            PRIMARY KEY(path, message_index)
+            content_hash INTEGER NOT NULL,
+            UNIQUE(session, message_index)
+        );
+        CREATE TABLE IF NOT EXISTS message_text (
+            id INTEGER PRIMARY KEY,
+            symbols TEXT NOT NULL,
+            body TEXT
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
             body,
+            content = '',
+            contentless_delete = 1,
             tokenize = 'unicode61'
         );
         ",
@@ -621,6 +658,17 @@ fn build_sqlite_search_index(
         db_path: db_path.to_path_buf(),
         rowid_to_index,
     }))
+}
+
+fn remove_legacy_search_indexes(db_path: &Path) {
+    if db_path.file_name() != Some(SEARCH_INDEX_FILE.as_ref()) {
+        return;
+    }
+    for name in LEGACY_SEARCH_INDEX_FILES {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(db_path.with_file_name(format!("{name}{suffix}")));
+        }
+    }
 }
 
 fn ensure_private_cache_dir(path: &Path) -> std::io::Result<()> {
@@ -658,96 +706,231 @@ fn sync_sqlite_search_index(
     conversations: &[Conversation],
 ) -> SearchIndexResult<HashMap<String, SearchMeta>> {
     let existing = read_sqlite_meta(conn)?;
-    let changes: Vec<IndexChange> = conversations
-        .par_iter()
-        .filter_map(|conv| {
-            let path = conv.path.to_string_lossy().to_string();
-            let Some((fingerprint, modified)) = file_fingerprint(&conv.path) else {
-                return Some(IndexChange::Delete(path));
-            };
-            if existing.get(&path).is_some_and(|meta| {
-                meta.session_id == conv.session_id && meta.fingerprint == fingerprint
-            }) {
-                return None;
-            }
 
-            let (body, messages) = indexed_body_and_messages(conv, modified);
-            Some(IndexChange::Upsert(IndexedSession {
-                path,
-                session_id: conv.session_id.clone(),
-                fingerprint,
-                body,
-                messages: messages
-                    .into_iter()
-                    .filter(|message| SearchScope::All.matches(message.role))
-                    .map(|message| IndexedMessage {
-                        message_index: message.message_index,
-                        role: message.role,
-                        body: normalize_for_index_body(&message.text),
-                    })
-                    .collect(),
-            }))
+    // This also removes sessions that are no longer listed, but keeps sessions
+    // that only the current filters exclude.
+    let gone: Vec<&String> = existing
+        .keys()
+        .filter(|path| matches!(Path::new(path).try_exists(), Ok(false)))
+        .collect();
+
+    let stale: Vec<(&Conversation, SearchFileFingerprint, SystemTime)> = conversations
+        .iter()
+        .filter_map(|conv| {
+            let (fingerprint, modified) = file_fingerprint(&conv.path)?;
+            let unchanged = existing
+                .get(conv.path.to_string_lossy().as_ref())
+                .is_some_and(|meta| {
+                    meta.session_id == conv.session_id && meta.fingerprint == fingerprint
+                });
+            (!unchanged).then_some((conv, fingerprint, modified))
         })
         .collect();
 
-    if changes.is_empty() {
+    if gone.is_empty() && stale.is_empty() {
         return Ok(existing);
     }
 
-    let tx = conn.transaction()?;
-    for change in changes {
-        match change {
-            IndexChange::Upsert(session) => {
-                delete_indexed_path(&tx, &session.path)?;
-                tx.execute(
-                    "
-                    INSERT INTO session_meta(path, session_id, size, modified_secs, modified_nanos)
-                    VALUES (?1, ?2, ?3, ?4, ?5)
-                    ",
-                    params![
-                        session.path,
-                        session.session_id,
-                        session.fingerprint.size,
-                        session.fingerprint.modified_secs,
-                        session.fingerprint.modified_nanos
-                    ],
-                )?;
-                let rowid = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO session_fts(rowid, body) VALUES (?1, ?2)",
-                    params![rowid, session.body],
-                )?;
-                for message in session.messages {
-                    tx.execute(
-                        "
-                        INSERT INTO message_meta(path, message_index, role)
-                        VALUES (?1, ?2, ?3)
-                        ",
-                        params![
-                            &session.path,
-                            message.message_index as i64,
-                            message.role.as_str()
-                        ],
-                    )?;
-                    let rowid = tx.last_insert_rowid();
-                    tx.execute(
-                        "INSERT INTO message_fts(rowid, body) VALUES (?1, ?2)",
-                        params![rowid, message.body],
-                    )?;
-                }
+    if !gone.is_empty() {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for path in gone {
+            delete_indexed_path(&tx, path)?;
+        }
+        tx.commit()?;
+    }
+
+    let mut rest = stale.as_slice();
+    while !rest.is_empty() {
+        let (batch, tail) = rest.split_at(batch_len(rest.iter().map(|(_, file, _)| file.size)));
+        rest = tail;
+        let sessions: Vec<IndexedSession> = batch
+            .par_iter()
+            .map(|(conv, fingerprint, modified)| indexed_session(conv, *fingerprint, *modified))
+            .collect();
+
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for session in &sessions {
+            upsert_session(&tx, session)?;
+        }
+        tx.commit()?;
+    }
+
+    reclaim_disk_space(conn);
+    Ok(read_sqlite_meta(conn)?)
+}
+
+/// Number of leading files that fit in one batch. One file always fits.
+fn batch_len(sizes: impl Iterator<Item = i64>) -> usize {
+    let mut total = 0u64;
+    let mut count = 0;
+    for size in sizes {
+        total = total.saturating_add(size.max(0) as u64);
+        if count > 0 && total > INDEX_BATCH_BYTES {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
+fn indexed_session(
+    conv: &Conversation,
+    fingerprint: SearchFileFingerprint,
+    modified: SystemTime,
+) -> IndexedSession {
+    let (body, messages) = indexed_body_and_messages(conv, modified);
+    IndexedSession {
+        path: conv.path.to_string_lossy().to_string(),
+        session_id: conv.session_id.clone(),
+        fingerprint,
+        body,
+        messages: messages
+            .into_iter()
+            .map(|message| IndexedMessage {
+                message_index: message.message_index,
+                role: message.role,
+                body: normalize_for_index_body(&message.text),
+            })
+            .collect(),
+    }
+}
+
+/// Write one session. Agents append to their session files, so most messages of
+/// a changed session are already in the index: write only the ones that differ.
+fn upsert_session(conn: &Connection, session: &IndexedSession) -> rusqlite::Result<()> {
+    let session_rowid: i64 = conn
+        .prepare_cached(
+            "
+            INSERT INTO session_meta(path, session_id, size, modified_secs, modified_nanos, symbols)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(path) DO UPDATE SET
+                session_id = excluded.session_id,
+                size = excluded.size,
+                modified_secs = excluded.modified_secs,
+                modified_nanos = excluded.modified_nanos,
+                symbols = excluded.symbols
+            RETURNING id
+            ",
+        )?
+        .query_row(
+            params![
+                session.path,
+                session.session_id,
+                session.fingerprint.size,
+                session.fingerprint.modified_secs,
+                session.fingerprint.modified_nanos,
+                symbol_runs(&session.body)
+            ],
+            |row| row.get(0),
+        )?;
+    conn.prepare_cached("DELETE FROM session_fts WHERE rowid = ?1")?
+        .execute(params![session_rowid])?;
+    conn.prepare_cached("INSERT INTO session_fts(rowid, body) VALUES (?1, ?2)")?
+        .execute(params![session_rowid, session.body])?;
+
+    let mut indexed: HashMap<usize, (i64, i64)> = conn
+        .prepare_cached(
+            "SELECT message_index, id, content_hash FROM message_meta WHERE session = ?1",
+        )?
+        .query_map(params![session_rowid], |row| {
+            Ok((row.get::<_, i64>(0)? as usize, (row.get(1)?, row.get(2)?)))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    for message in &session.messages {
+        let content_hash = message.content_hash();
+        if let Some((rowid, indexed_hash)) = indexed.remove(&message.message_index) {
+            if indexed_hash == content_hash {
+                continue;
             }
-            IndexChange::Delete(path) => {
-                delete_indexed_path(&tx, &path)?;
-            }
+            delete_message(conn, rowid)?;
+        }
+
+        conn.prepare_cached(
+            "
+            INSERT INTO message_meta(session, message_index, role, content_hash)
+            VALUES (?1, ?2, ?3, ?4)
+            ",
+        )?
+        .execute(params![
+            session_rowid,
+            message.message_index as i64,
+            message.role.as_str(),
+            content_hash
+        ])?;
+        let rowid = conn.last_insert_rowid();
+        let snippet_body = matches!(message.role, SearchRole::User | SearchRole::Assistant)
+            .then_some(&message.body);
+        conn.prepare_cached("INSERT INTO message_text(id, symbols, body) VALUES (?1, ?2, ?3)")?
+            .execute(params![rowid, symbol_runs(&message.body), snippet_body])?;
+        conn.prepare_cached("INSERT INTO message_fts(rowid, body) VALUES (?1, ?2)")?
+            .execute(params![rowid, message.body])?;
+    }
+
+    for (rowid, _) in indexed.into_values() {
+        delete_message(conn, rowid)?;
+    }
+    Ok(())
+}
+
+/// Distinct runs of symbol characters. A literal term has no letter, digit or
+/// space, so it is in the text exactly when it is in one of these runs.
+fn symbol_runs(body: &str) -> String {
+    // SQLite LIKE stops at a NUL character, so a run must not contain one.
+    body.split(|ch: char| ch.is_alphanumeric() || ch.is_whitespace() || ch == '\0')
+        .filter(|run| !run.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A contentless FTS table only marks deleted rows. Their terms stay on the disk
+/// until a merge rewrites the segment. SQLite selects the segments that need it.
+/// The limit bounds the work of one run; the next run continues.
+fn merge_deleted_terms(conn: &Connection, table: &str) -> rusqlite::Result<()> {
+    const PAGES_PER_STEP: i64 = 2_000;
+    const MAX_STEPS: usize = 32;
+
+    let sql = format!("INSERT INTO {table}({table}, rank) VALUES ('merge', ?1)");
+    let mut stmt = conn.prepare(&sql)?;
+    for _ in 0..MAX_STEPS {
+        let before = conn.total_changes();
+        stmt.execute([PAGES_PER_STEP])?;
+        // SQLite documents fewer than 2 changes as "nothing left to merge".
+        if conn.total_changes() - before < 2 {
+            break;
         }
     }
-    tx.commit()?;
-    Ok(read_sqlite_meta(conn)?)
+    Ok(())
+}
+
+/// Give free pages back to the disk. The index is complete without this step,
+/// so another process that holds the lock is not an error.
+fn reclaim_disk_space(conn: &Connection) {
+    for table in ["session_fts", "message_fts"] {
+        let _ = merge_deleted_terms(conn, table);
+    }
+    let pragma = |name| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0));
+    if let (Ok(free), Ok(pages)) = (pragma("freelist_count"), pragma("page_count")) {
+        if free > pages / 10 {
+            // Each step frees one page, so read the statement to its end.
+            // `execute_batch` does only the first step.
+            let _ = conn
+                .prepare("PRAGMA incremental_vacuum")
+                .and_then(|mut stmt| {
+                    let mut rows = stmt.query([])?;
+                    while rows.next()?.is_some() {}
+                    Ok(())
+                });
+        }
+    }
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 }
 
 fn read_sqlite_meta(conn: &Connection) -> rusqlite::Result<HashMap<String, SearchMeta>> {
     let mut stmt = conn.prepare(
-        "SELECT rowid, path, session_id, size, modified_secs, modified_nanos FROM session_meta",
+        "SELECT id, path, session_id, size, modified_secs, modified_nanos FROM session_meta",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok((
@@ -773,16 +956,36 @@ fn read_sqlite_meta(conn: &Connection) -> rusqlite::Result<HashMap<String, Searc
 }
 
 fn delete_indexed_path(conn: &Connection, path: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM session_fts WHERE rowid IN (SELECT rowid FROM session_meta WHERE path = ?1)",
-        params![path],
-    )?;
-    conn.execute("DELETE FROM session_meta WHERE path = ?1", params![path])?;
-    conn.execute(
-        "DELETE FROM message_fts WHERE rowid IN (SELECT rowid FROM message_meta WHERE path = ?1)",
-        params![path],
-    )?;
-    conn.execute("DELETE FROM message_meta WHERE path = ?1", params![path])?;
+    let session: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM session_meta WHERE path = ?1",
+            params![path],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(session) = session else {
+        return Ok(());
+    };
+    for table in ["message_fts WHERE rowid", "message_text WHERE id"] {
+        conn.execute(
+            &format!("DELETE FROM {table} IN (SELECT id FROM message_meta WHERE session = ?1)"),
+            params![session],
+        )?;
+    }
+    conn.execute("DELETE FROM message_meta WHERE session = ?1", [session])?;
+    conn.execute("DELETE FROM session_fts WHERE rowid = ?1", [session])?;
+    conn.execute("DELETE FROM session_meta WHERE id = ?1", [session])?;
+    Ok(())
+}
+
+fn delete_message(conn: &Connection, rowid: i64) -> rusqlite::Result<()> {
+    for sql in [
+        "DELETE FROM message_fts WHERE rowid = ?1",
+        "DELETE FROM message_text WHERE id = ?1",
+        "DELETE FROM message_meta WHERE id = ?1",
+    ] {
+        conn.prepare_cached(sql)?.execute([rowid])?;
+    }
     Ok(())
 }
 
@@ -886,7 +1089,7 @@ pub fn search_full(
     }
 
     match index {
-        FullSearchIndex::Sqlite(index) => search_sqlite(conversations, index, query)
+        FullSearchIndex::Sqlite(index) => search_sqlite(conversations, index, query, false)
             .unwrap_or_else(|_| {
                 let searchable = precompute_uncached_full_search_text(conversations);
                 search(conversations, &searchable, query, now)
@@ -905,7 +1108,7 @@ pub fn search_full_exact(
     match index {
         FullSearchIndex::Sqlite(index) => {
             let candidates =
-                search_sqlite_exact(conversations, index, query).unwrap_or_else(|_| {
+                search_sqlite(conversations, index, query, true).unwrap_or_else(|_| {
                     let searchable = precompute_uncached_full_search_text(conversations);
                     search_exact(conversations, &searchable, query, now)
                 });
@@ -918,23 +1121,27 @@ pub fn search_full_exact(
     }
 }
 
+/// Message matches, newest session first, at most `limit`.
 pub fn search_message_hits(
     conversations: &[Conversation],
     index: &FullSearchIndex,
     query: &str,
     scope: SearchScope,
     exact: bool,
+    limit: usize,
     now: DateTime<Local>,
 ) -> Vec<MessageSearchHit> {
+    let in_memory = || {
+        let mut hits = search_message_hits_in_memory(conversations, query, scope, exact, now);
+        hits.truncate(limit);
+        hits
+    };
     match index {
         FullSearchIndex::Sqlite(index) => {
-            search_sqlite_messages(conversations, index, query, scope, exact).unwrap_or_else(|_| {
-                search_message_hits_in_memory(conversations, query, scope, exact, now)
-            })
+            search_sqlite_messages(conversations, index, query, scope, exact, limit)
+                .unwrap_or_else(|_| in_memory())
         }
-        FullSearchIndex::InMemory(_) => {
-            search_message_hits_in_memory(conversations, query, scope, exact, now)
-        }
+        FullSearchIndex::InMemory(_) => in_memory(),
     }
 }
 
@@ -1006,77 +1213,65 @@ fn search_sqlite_messages(
     query: &str,
     scope: SearchScope,
     exact: bool,
+    limit: usize,
 ) -> rusqlite::Result<Vec<MessageSearchHit>> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let suffix = if exact { "" } else { "*" };
-    let Some(plan) = fts_query_plan(query, suffix) else {
+    let Some(plan) = fts_query_plan(query.trim(), suffix) else {
         return Ok(Vec::new());
     };
-    let Some((mut where_sql, mut args, has_match)) = fts_where("message_fts", plan) else {
-        return Ok(Vec::new());
-    };
+    let mut filter = fts_filter("message_fts", "message_text", plan);
     if let Some(scope_sql) = scope.sql_filter() {
-        where_sql.push_str(" AND ");
-        where_sql.push_str(scope_sql);
+        filter.where_sql.push_str(" AND ");
+        filter.where_sql.push_str(scope_sql);
     }
-    let rank_expr = if has_match {
-        "bm25(message_fts)"
-    } else {
-        "0.0"
-    };
+    let FtsFilter {
+        where_sql,
+        args,
+        rank_sql,
+        fts_join_sql,
+    } = filter;
 
     let conn = Connection::open_with_flags(&index.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    // Resolve hits to conversations through the joined meta row instead of a
-    // preloaded rowid map: the index can hold ~1M message rows and loading
-    // them up front dominated search startup.
-    let path_to_index: HashMap<String, usize> = conversations
-        .iter()
-        .enumerate()
-        .map(|(idx, conv)| (conv.path.to_string_lossy().to_string(), idx))
-        .collect();
-
     let mut stmt = conn.prepare(&format!(
         "
-        SELECT message_meta.path, message_meta.message_index, message_meta.role,
-            {rank_expr} AS rank,
-            snippet(message_fts, 0, '[', ']', '...', 16) AS snippet
-        FROM message_fts
-        JOIN message_meta ON message_meta.rowid = message_fts.rowid
+        SELECT message_meta.id, message_meta.session, message_meta.message_index,
+            message_meta.role, {rank_sql} AS rank
+        FROM message_text
+        JOIN message_meta ON message_meta.id = message_text.id
+        {fts_join_sql}
         WHERE {where_sql}
-        ORDER BY rank, message_fts.rowid
+        ORDER BY rank, message_meta.id
         "
     ))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(args.drain(..)), |row| {
-        let role: String = row.get(2)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
         Ok((
-            row.get::<_, String>(0)?,
+            row.get::<_, i64>(0)?,
             row.get::<_, i64>(1)?,
-            role,
-            row.get::<_, f64>(3)?,
-            row.get::<_, String>(4)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, f64>(4)?,
         ))
     })?;
 
     let mut hits = Vec::new();
     for row in rows {
-        let (path, message_index, role, score, snippet) = row?;
-        let Some(&conversation_index) = path_to_index.get(&path) else {
+        let (rowid, session, message_index, role, score) = row?;
+        let Some(&conversation_index) = index.rowid_to_index.get(&session) else {
             continue;
         };
-        hits.push(MessageSearchHit {
-            conversation_index,
-            message_index: message_index.try_into().unwrap_or(0),
-            role: SearchRole::from_str(&role).unwrap_or(SearchRole::Tool),
-            snippet: clean_snippet(&snippet),
-            score,
-        });
+        hits.push((
+            rowid,
+            MessageSearchHit {
+                conversation_index,
+                message_index: message_index.try_into().unwrap_or(0),
+                role: SearchRole::from_str(&role).unwrap_or(SearchRole::Tool),
+                snippet: String::new(),
+                score,
+            },
+        ));
     }
 
-    hits.sort_unstable_by(|a, b| {
+    hits.sort_unstable_by(|(_, a), (_, b)| {
         conversations[b.conversation_index]
             .timestamp
             .cmp(&conversations[a.conversation_index].timestamp)
@@ -1088,8 +1283,46 @@ fn search_sqlite_messages(
             .then_with(|| a.conversation_index.cmp(&b.conversation_index))
             .then_with(|| a.message_index.cmp(&b.message_index))
     });
+    hits.truncate(limit);
+    fill_snippets(&conn, conversations, &mut hits, query, exact)?;
 
-    Ok(hits)
+    Ok(hits.into_iter().map(|(_, hit)| hit).collect())
+}
+
+/// The index has the text of user and assistant messages only. For tool
+/// messages, read the session file, one time for each session.
+fn fill_snippets(
+    conn: &Connection,
+    conversations: &[Conversation],
+    hits: &mut [(i64, MessageSearchHit)],
+    query: &str,
+    exact: bool,
+) -> rusqlite::Result<()> {
+    let words = snippet_words(query);
+    let mut from_file: BTreeMap<usize, Vec<&mut MessageSearchHit>> = BTreeMap::new();
+    let mut stmt = conn.prepare("SELECT body FROM message_text WHERE id = ?1")?;
+    for (rowid, hit) in hits {
+        match stmt.query_row([*rowid], |row| row.get::<_, Option<String>>(0))? {
+            Some(body) => hit.snippet = highlighted_snippet(&body, &words, exact),
+            None => from_file
+                .entry(hit.conversation_index)
+                .or_default()
+                .push(hit),
+        }
+    }
+
+    from_file
+        .into_par_iter()
+        .for_each(|(conversation_index, hits)| {
+            let messages = search_messages_for_conversation(&conversations[conversation_index]);
+            for hit in hits {
+                if let Some(message) = messages.get(hit.message_index) {
+                    let body = normalize_for_index_body(&message.text);
+                    hit.snippet = highlighted_snippet(&body, &words, exact);
+                }
+            }
+        });
+    Ok(())
 }
 
 fn filter_exact_full_transcript_matches(
@@ -1139,83 +1372,27 @@ fn search_sqlite(
     conversations: &[Conversation],
     index: &SqliteSearchIndex,
     query: &str,
+    exact: bool,
 ) -> rusqlite::Result<Vec<usize>> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok((0..conversations.len()).collect());
-    }
-
-    let Some(plan) = fts_query_plan(query, "*") else {
+    let suffix = if exact { "" } else { "*" };
+    let Some(plan) = fts_query_plan(query.trim(), suffix) else {
         return Ok((0..conversations.len()).collect());
     };
-    let Some((where_sql, args, has_match)) = fts_where("session_fts", plan) else {
-        return Ok((0..conversations.len()).collect());
-    };
-    let rank_expr = if has_match {
-        "bm25(session_fts)"
-    } else {
-        "0.0"
-    };
+    let FtsFilter {
+        where_sql,
+        args,
+        rank_sql,
+        fts_join_sql,
+    } = fts_filter("session_fts", "session_meta", plan);
 
     let conn = Connection::open_with_flags(&index.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut stmt = conn.prepare(&format!(
         "
-        SELECT rowid, {rank_expr} AS rank
-        FROM session_fts
+        SELECT session_meta.id, {rank_sql} AS rank
+        FROM session_meta
+        {fts_join_sql}
         WHERE {where_sql}
-        ORDER BY rank, rowid
-        "
-    ))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
-    })?;
-
-    let mut scored = Vec::new();
-    for row in rows {
-        let (rowid, rank) = row?;
-        let Some(&idx) = index.rowid_to_index.get(&rowid) else {
-            continue;
-        };
-        scored.push((idx, rank, conversations[idx].timestamp));
-    }
-
-    scored.sort_unstable_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-    });
-
-    Ok(scored.into_iter().map(|(idx, _, _)| idx).collect())
-}
-
-fn search_sqlite_exact(
-    conversations: &[Conversation],
-    index: &SqliteSearchIndex,
-    query: &str,
-) -> rusqlite::Result<Vec<usize>> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok((0..conversations.len()).collect());
-    }
-
-    let Some(plan) = fts_query_plan(query, "") else {
-        return Ok((0..conversations.len()).collect());
-    };
-    let Some((where_sql, args, has_match)) = fts_where("session_fts", plan) else {
-        return Ok((0..conversations.len()).collect());
-    };
-    let rank_expr = if has_match {
-        "bm25(session_fts)"
-    } else {
-        "0.0"
-    };
-
-    let conn = Connection::open_with_flags(&index.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut stmt = conn.prepare(&format!(
-        "
-        SELECT rowid, {rank_expr} AS rank
-        FROM session_fts
-        WHERE {where_sql}
-        ORDER BY rank, rowid
+        ORDER BY rank, session_meta.id
         "
     ))?;
     let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
@@ -1294,26 +1471,38 @@ fn quoted_fts_term(term: &str, suffix: &str) -> String {
     format!("\"{}\"{}", term.replace('"', "\"\""), suffix)
 }
 
-fn fts_where(table: &str, plan: FtsQueryPlan) -> Option<(String, Vec<String>, bool)> {
+struct FtsFilter {
+    where_sql: String,
+    args: Vec<String>,
+    rank_sql: String,
+    fts_join_sql: String,
+}
+
+/// Words go to the FTS table. Literal terms go to `symbols` in `symbol_table`,
+/// because the FTS table does not hold the text. A plan has at least one term.
+fn fts_filter(fts_table: &str, symbol_table: &str, plan: FtsQueryPlan) -> FtsFilter {
     let mut clauses = Vec::new();
     let mut args = Vec::new();
-    let mut has_match = false;
+    let mut rank_sql = "0.0".to_string();
+    let mut fts_join_sql = String::new();
 
     if let Some(match_query) = plan.match_query {
-        clauses.push(format!("{table} MATCH ?"));
+        clauses.push(format!("{fts_table} MATCH ?"));
         args.push(match_query);
-        has_match = true;
+        rank_sql = format!("bm25({fts_table})");
+        fts_join_sql = format!("JOIN {fts_table} ON {fts_table}.rowid = {symbol_table}.id");
     }
 
     for term in plan.literal_terms {
-        clauses.push(format!("{table}.body LIKE ? ESCAPE '\\'"));
+        clauses.push(format!("{symbol_table}.symbols LIKE ? ESCAPE '\\'"));
         args.push(format!("%{}%", escape_like(&term)));
     }
 
-    if clauses.is_empty() {
-        None
-    } else {
-        Some((clauses.join(" AND "), args, has_match))
+    FtsFilter {
+        where_sql: clauses.join(" AND "),
+        args,
+        rank_sql,
+        fts_join_sql,
     }
 }
 
@@ -1335,6 +1524,78 @@ fn clean_snippet(snippet: &str) -> String {
         .join(" ")
         .trim()
         .to_string()
+}
+
+/// Query words, split in the same way as the FTS tokenizer splits them.
+fn snippet_words(query: &str) -> Vec<String> {
+    query
+        .to_lowercase()
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Text around the first match, with each matched word in brackets.
+fn highlighted_snippet(body: &str, words: &[String], exact: bool) -> String {
+    const WORDS_BEFORE: usize = 4;
+    const WORDS_TOTAL: usize = 16;
+    const MAX_BYTES_BEFORE: usize = 60;
+
+    let mut tokens: Vec<(usize, &str)> = Vec::new();
+    let mut first_match = None;
+    let mut offset = 0;
+    for piece in body.split_inclusive(|ch: char| !ch.is_alphanumeric()) {
+        let token = piece.trim_end_matches(|ch: char| !ch.is_alphanumeric());
+        if !token.is_empty() {
+            if first_match.is_none() && is_snippet_match(token, words, exact) {
+                first_match = Some(tokens.len());
+            }
+            tokens.push((offset, token));
+            if first_match.is_some_and(|first| tokens.len() > first + WORDS_TOTAL) {
+                break;
+            }
+        }
+        offset += piece.len();
+    }
+
+    let first = first_match.unwrap_or(0);
+    let mut start = first.saturating_sub(WORDS_BEFORE);
+    while start < first && tokens[first].0 - tokens[start].0 > MAX_BYTES_BEFORE {
+        start += 1;
+    }
+    let end = (start + WORDS_TOTAL).min(tokens.len());
+
+    let mut position = if start == 0 { 0 } else { tokens[start].0 };
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push_str("...");
+    }
+    for (offset, token) in &tokens[start..end] {
+        snippet.push_str(&body[position..*offset]);
+        if is_snippet_match(token, words, exact) {
+            snippet.push_str(&format!("[{token}]"));
+        } else {
+            snippet.push_str(token);
+        }
+        position = offset + token.len();
+    }
+    if end < tokens.len() {
+        snippet.push_str("...");
+    } else {
+        snippet.push_str(&body[position..]);
+    }
+    clean_snippet(&snippet)
+}
+
+fn is_snippet_match(token: &str, words: &[String], exact: bool) -> bool {
+    words.iter().any(|word| {
+        if exact {
+            token == word
+        } else {
+            token.starts_with(word.as_str())
+        }
+    })
 }
 
 fn snippet_for_query(text: &str, query_words: &[String]) -> String {
@@ -1688,6 +1949,7 @@ mod tests {
             "hidden-tool-needle",
             SearchScope::Visible,
             false,
+            usize::MAX,
             Local::now(),
         );
         let tools = search_message_hits(
@@ -1696,6 +1958,7 @@ mod tests {
             "hidden-tool-needle",
             SearchScope::Tools,
             false,
+            usize::MAX,
             Local::now(),
         );
 
@@ -1710,6 +1973,7 @@ mod tests {
             "launch-script-name",
             SearchScope::Tools,
             false,
+            usize::MAX,
             Local::now(),
         );
         assert_eq!(script_hits.len(), 1);
@@ -1883,5 +2147,192 @@ mod tests {
         let meta = read_sqlite_meta(&conn).unwrap();
         assert!(meta.contains_key(&first.path().to_string_lossy().to_string()));
         assert!(meta.contains_key(&second.path().to_string_lossy().to_string()));
+    }
+
+    fn message_ids(db_path: &Path) -> Vec<i64> {
+        let conn = Connection::open(db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id FROM message_meta ORDER BY message_index")
+            .unwrap();
+        let ids = stmt.query_map([], |row| row.get(0)).unwrap();
+        ids.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    fn tool_output_line(output: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-05-21T20:00:03Z","type":"response_item","payload":{{"type":"function_call_output","output":"{output}"}}}}"#
+        )
+    }
+
+    const USER_LINE: &str = r#"{"timestamp":"2026-05-21T20:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"Visible transcript"}}"#;
+
+    #[test]
+    fn index_does_not_store_tool_output_text() {
+        let output = tool_output_line("secretneedle -> done");
+        let file = codex_jsonl(&[USER_LINE, &output]);
+        let conversations = vec![conversation(
+            SessionSource::Codex,
+            file.path().to_path_buf(),
+            "Visible transcript",
+            "",
+        )];
+        let cache_dir = tempdir().unwrap();
+        let db_path = cache_dir.path().join("search-index.sqlite");
+        let index = precompute_full_search_index_with_db_path(&conversations, &db_path);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let stored: Vec<Option<String>> = conn
+            .prepare("SELECT body FROM message_text ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(stored, vec![Some("visible transcript".to_string()), None]);
+
+        // The snippet comes from the session file; symbols still match.
+        for query in ["secretneedle", "->", "secretneedle ->"] {
+            let hits = search_message_hits(
+                &conversations,
+                &index,
+                query,
+                SearchScope::Tools,
+                false,
+                usize::MAX,
+                Local::now(),
+            );
+            assert_eq!(hits.len(), 1, "{query}");
+            assert!(hits[0].snippet.contains("secretneedle"), "{query}");
+        }
+    }
+
+    #[test]
+    fn append_keeps_the_indexed_messages() {
+        let first = tool_output_line("alpha");
+        let second = tool_output_line("beta");
+        let changed = tool_output_line("gamma");
+        let mut file = codex_jsonl(&[USER_LINE, &first]);
+        let conversations = vec![conversation(
+            SessionSource::Codex,
+            file.path().to_path_buf(),
+            "Visible transcript",
+            "",
+        )];
+        let cache_dir = tempdir().unwrap();
+        let db_path = cache_dir.path().join("search-index.sqlite");
+        let count = |index: &FullSearchIndex, query: &str| {
+            search_message_hits(
+                &conversations,
+                index,
+                query,
+                SearchScope::All,
+                false,
+                usize::MAX,
+                Local::now(),
+            )
+            .len()
+        };
+
+        precompute_full_search_index_with_db_path(&conversations, &db_path);
+        let before = message_ids(&db_path);
+
+        write_codex_jsonl(&mut file, &[USER_LINE, &first, &second]);
+        let index = precompute_full_search_index_with_db_path(&conversations, &db_path);
+        let after = message_ids(&db_path);
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[..2], before[..]);
+        assert_eq!(count(&index, "beta"), 1);
+
+        // A shorter, different file removes the rows that no longer apply.
+        write_codex_jsonl(&mut file, &[USER_LINE, &changed]);
+        let index = precompute_full_search_index_with_db_path(&conversations, &db_path);
+        assert_eq!(message_ids(&db_path).len(), 2);
+        assert_eq!(count(&index, "alpha"), 0);
+        assert_eq!(count(&index, "beta"), 0);
+        assert_eq!(count(&index, "gamma"), 1);
+    }
+
+    #[test]
+    fn deleted_session_files_leave_the_index_and_free_the_disk() {
+        let words: Vec<String> = (0..400_000).map(|n| format!("word{n}")).collect();
+        let lines: Vec<String> = words
+            .chunks(5_000)
+            .map(|c| tool_output_line(&c.join(" ")))
+            .collect();
+        let large = codex_jsonl(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let small = codex_jsonl(&[USER_LINE]);
+        let conversations: Vec<Conversation> = [&large, &small]
+            .map(|file| {
+                conversation(
+                    SessionSource::Codex,
+                    file.path().to_path_buf(),
+                    "Visible transcript",
+                    "",
+                )
+            })
+            .into();
+        let cache_dir = tempdir().unwrap();
+        let db_path = cache_dir.path().join("search-index.sqlite");
+        precompute_full_search_index_with_db_path(&conversations, &db_path);
+        let full_size = fs::metadata(&db_path).unwrap().len();
+
+        // The deleted session is not in the list that the app passes.
+        large.close().unwrap();
+        precompute_full_search_index_with_db_path(&conversations[1..], &db_path);
+
+        assert_eq!(message_ids(&db_path).len(), 1);
+        let size = fs::metadata(&db_path).unwrap().len();
+        assert!(size < full_size / 4, "{size} of {full_size}");
+    }
+
+    #[test]
+    fn upgrade_removes_only_the_legacy_indexes() {
+        let cache_dir = tempdir().unwrap();
+        let path = |name: &str| cache_dir.path().join(name);
+        for name in [
+            "search-index-v4.sqlite",
+            "search-index-v4.sqlite-wal",
+            "startup-index.sqlite",
+        ] {
+            fs::write(path(name), "").unwrap();
+        }
+
+        precompute_full_search_index_with_db_path(&[], &path(SEARCH_INDEX_FILE));
+
+        assert!(!path("search-index-v4.sqlite").exists());
+        assert!(!path("search-index-v4.sqlite-wal").exists());
+        assert!(path("startup-index.sqlite").exists());
+        assert!(path(SEARCH_INDEX_FILE).exists());
+    }
+
+    #[test]
+    fn symbol_runs_are_distinct_and_have_no_nul() {
+        assert_eq!(symbol_runs("a -> b->c \0=> d_e"), "-> => _");
+        assert_eq!(symbol_runs("only words"), "");
+    }
+
+    #[test]
+    fn batches_are_bounded_but_never_empty() {
+        let limit = INDEX_BATCH_BYTES as i64;
+        assert_eq!(batch_len([limit * 4, 1].into_iter()), 1);
+        assert_eq!(batch_len([limit / 2, limit / 2, 1].into_iter()), 2);
+        assert_eq!(batch_len([1, 2, 3].into_iter()), 3);
+    }
+
+    #[test]
+    fn snippet_marks_matches_and_stays_short() {
+        let words = snippet_words("Needle");
+        assert_eq!(
+            highlighted_snippet("a b c d e f needles, x", &words, false),
+            "...c d e f [needles], x"
+        );
+        assert_eq!(highlighted_snippet("needles x", &words, true), "needles x");
+        let long = format!("{} שלום needle", "x".repeat(5_000));
+        assert_eq!(
+            highlighted_snippet(&long, &words, false),
+            "...שלום [needle]"
+        );
+        assert_eq!(highlighted_snippet("", &words, false), "");
+        assert_eq!(highlighted_snippet("->", &[], false), "->");
     }
 }
